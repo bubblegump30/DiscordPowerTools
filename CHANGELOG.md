@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.7.0 — Bug fixes and quality of life
+
+### Fixed
+
+- Picking a reply saved the quoted message instead of the reply. Picking a message that linked to another message saved the linked one.
+- Consecutive messages were saved as "Unknown author".
+- Notes could be saved to the wrong channel after switching channels, and unsaved text was lost when the tab refreshed.
+- Reloading Discord replaced saved server and channel names with placeholders such as "Server 123456".
+- Notes, pins and bookmarks saved in one Discord tab could be erased by another open tab.
+- Visiting a server with Auto-Apply could turn PowerTools back on after you had switched it off.
+- The dashboard always opened in the top-left corner until it was dragged, and its close button could be swallowed by the header drag handler.
+- Focus Mode and Smart Search shortcuts did nothing while the message box was focused.
+- Escape in the message picker also reached Discord, which marks the channel as read.
+- Media tools listed avatars as media, listed one attachment twice, lost attachments once the message scrolled away, and could bookmark media under the wrong message.
+- Link cleaning removed functional parameters (`?ref=` on code hosts, `?tracking=`), rewrote links that had nothing to clean, and dropped punctuation after a link.
+- "Open DMs" sent PTB and Canary users to the stable site.
+- The privacy badge did not update its blocked count. Muted media removed by Discord was kept in memory.
+
+### Added
+
+- Import for JSON snapshots, with a review step. Existing records are never overwritten.
+- Alt+Shift+P opens or closes the dashboard. Arrow keys select Smart Search results. Ctrl+Enter saves notes.
+- A second click is required before clearing a library, deleting a workspace or resetting a tool.
+- Longer messages stay on screen longer.
+
+### Development
+
+- Update cross-spawn, eslint, minimatch and parse5 to versions without known advisories.
+- Add `tests/regression.cjs`.
+
 ## 1.6.0 — Reliability and accessibility
 
 - Preserve all 17 dashboard tabs and the existing author, script identity and MIT metadata.

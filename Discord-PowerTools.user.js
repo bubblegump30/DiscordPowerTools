@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Discord PowerTools
 // @namespace    https://greasyfork.org/
-// @version      1.6.0
+// @version      1.7.0
 // @description  Local Discord dashboard with themes, workspaces, saved messages, media tools, focus timers, link cleaning and performance diagnostics.
 // @author       KyleAustin85
 // @match        https://discord.com/*
@@ -23,7 +23,7 @@
   document.documentElement?.setAttribute('data-dpt-running', '1');
 
   const APP = 'DiscordPowerTools';
-  const VERSION = '1.6.0';
+  const VERSION = '1.7.0';
   const STORAGE_KEY = `${APP}:settings`;
   const SETTINGS_V3_KEY = `${APP}:settingsV3`;
   const NAV_DATA_KEY = `${APP}:serverChannelDataV1`;
@@ -178,6 +178,14 @@
     launcherGlow: true,
     fpsPosition: 'top-right'
   };
+
+  // Keys whose latest value exists only in memory because every storage write failed.
+  const unsavedKeys = new Set();
+  // Unsaved note text, kept per channel/server so re-rendering never discards typing.
+  const noteDrafts = new Map();
+  let routeNameTimer = 0;
+  let observerActive = false;
+  let pendingImport = null;
 
   let settings = loadSettings();
   let fpsHandle = 0;
@@ -342,6 +350,7 @@
   }
 
   function writeStoredValue(key, value) {
+    unsavedKeys.delete(key);
     // Keep private notes and saved messages in manager storage when available.
     try {
       if (typeof GM_setValue === 'function') {
@@ -363,6 +372,7 @@
       return true;
     } catch (error) {
       console.warn('[Discord PowerTools] Settings could not be saved', error);
+      unsavedKeys.add(key);
       if (document.body) toast('Storage full or unavailable. Your changes may not survive a reload.');
       return false;
     }
@@ -498,6 +508,31 @@
     return text || fallback;
   }
 
+  // Placeholder names are used until Discord has rendered the real ones.
+  function isPlaceholderName(value) {
+    return !value || /^(?:Server|Channel|DM) \d{1,6}$/.test(String(value));
+  }
+
+  function preferredName(next, previous) {
+    return isPlaceholderName(next) && previous ? previous : next;
+  }
+
+  function discordTitleParts() {
+    return String(document.title || '')
+      .replace(/^(?:\(\d+\)|•|\s)+/, '')
+      .split('|')
+      .map(part => part.trim())
+      .filter(part => part && part.toLowerCase() !== 'discord');
+  }
+
+  function cleanChannelLabel(value) {
+    return cleanLabel(
+      cleanLabel(value)
+        .replace(/^(?:(?:unread|\d+\+? (?:unread|mentions?)[^,]*),\s*)+/i, '')
+        .replace(/\s*\([a-z ]*channel\)$/i, '')
+    );
+  }
+
   function serverWorkspaceForGuild(guildId) {
     if (!guildId || !/^\d+$/.test(String(guildId))) return null;
     return navData.serverWorkspaces?.[guildId] || null;
@@ -536,7 +571,7 @@
 
       navData.serverWorkspaces[context.guildId] = record;
     } else {
-      record.serverName = currentServerName(context) || record.serverName;
+      record.serverName = preferredName(currentServerName(context), record.serverName);
       record.quickChannels =
         record.quickChannels && typeof record.quickChannels === 'object'
           ? record.quickChannels
@@ -611,7 +646,10 @@
     try {
       const snapshot = record.snapshot;
 
+      const masterEnabled = settings.enabled;
       settings = normalizeWorkspaceSettings(snapshot.settings);
+      // Merely visiting a server must never flip the master switch.
+      if (options.auto) settings.enabled = masterEnabled;
 
       // Apply Focus layout/config, but preserve the live timer and productivity stats.
       const focusRuntime = {
@@ -747,7 +785,7 @@
     if (marker === lastServerWorkspaceGuildId) return;
     lastServerWorkspaceGuildId = marker;
 
-    if (!context.isGuild || !context.guildId) return;
+    if (!powerToolsActive() || !context.isGuild || !context.guildId) return;
 
     const record = serverWorkspaceForGuild(context.guildId);
 
@@ -759,18 +797,17 @@
     });
   }
 
-  function setCurrentServerNote(value) {
-    const context = parseDiscordRoute();
-
+  function setCurrentServerNote(value, context = parseDiscordRoute()) {
     if (!context.isGuild || !context.guildId) {
       toast('Open a server first');
       return;
     }
 
-    const record = ensureServerWorkspace(context);
+    const record = serverWorkspaceForGuild(context.guildId) || ensureServerWorkspace(context);
     const note = String(value || '').trim().slice(0, 4000);
 
     record.note = note;
+    noteDrafts.delete(`server:${context.guildId}`);
     record.updatedAt = Date.now();
 
     navData.serverWorkspaces[context.guildId] = record;
@@ -1057,7 +1094,8 @@
       placeholder: 'Local note for this server…'
     });
 
-    noteInput.value = record?.note || '';
+    const saveNote = () => setCurrentServerNote(noteInput.value, context);
+    bindNoteDraft(noteInput, `server:${context.guildId}`, record?.note || '', saveNote);
 
     const hero = el('div', { class: 'dpt-serverws-hero' }, [
       el('div', { class: 'dpt-serverws-hero-copy' }, [
@@ -1186,10 +1224,10 @@
     const noteActions = el('div', {
       class: 'dpt-grid dpt-serverws-note-actions'
     }, [
-      button('Save Server Note', () => setCurrentServerNote(noteInput.value)),
+      button('Save Server Note', saveNote),
       button('Clear Server Note', () => {
         noteInput.value = '';
-        setCurrentServerNote('');
+        setCurrentServerNote('', context);
       }, true)
     ]);
 
@@ -1204,10 +1242,9 @@
           ]
     );
 
-    const deleteButton = button(
+    const deleteButton = confirmButton(
       'Delete Server Workspace',
-      () => deleteServerWorkspace(context.guildId),
-      true
+      () => deleteServerWorkspace(context.guildId)
     );
     deleteButton.disabled = !record;
 
@@ -1274,10 +1311,9 @@
     );
     copy.classList.add('dpt-nav-mini');
 
-    const remove = button(
+    const remove = confirmButton(
       'Delete',
-      () => deleteServerWorkspace(record.guildId),
-      true
+      () => deleteServerWorkspace(record.guildId)
     );
     remove.classList.add('dpt-nav-mini');
 
@@ -1341,21 +1377,15 @@
           || anchor.getAttribute('title')
           || anchor.textContent;
 
-        const cleaned = cleanLabel(label);
+        const cleaned = cleanChannelLabel(label);
         if (cleaned && cleaned.length <= 90) return cleaned;
       }
     } catch {}
 
     // Document title is a stable semantic fallback and avoids hashed class names.
     try {
-      const title = String(document.title || '')
-        .replace(/^\(\d+\)\s*/, '')
-        .trim();
-
-      const parts = title.split('|').map(part => part.trim()).filter(Boolean);
-      const useful = parts.filter(part => part.toLowerCase() !== 'discord');
-
-      const channelPart = useful.find(part => part.startsWith('#'));
+      const useful = discordTitleParts();
+      const channelPart = useful.find(part => part.startsWith(context.isDM ? '@' : '#'));
       if (channelPart) return cleanLabel(channelPart);
     } catch {}
 
@@ -1382,15 +1412,7 @@
     } catch {}
 
     try {
-      const title = String(document.title || '')
-        .replace(/^\(\d+\)\s*/, '')
-        .trim();
-
-      const parts = title.split('|').map(part => part.trim()).filter(Boolean);
-      const useful = parts.filter(part =>
-        part.toLowerCase() !== 'discord'
-        && !part.startsWith('#')
-      );
+      const useful = discordTitleParts().filter(part => !part.startsWith('#'));
 
       if (useful.length) {
         const candidate = useful[useful.length - 1];
@@ -1487,15 +1509,14 @@
     renderServerChannelStudio();
   }
 
-  function setCurrentChannelNote(note) {
-    const key = channelKey();
-
+  function setCurrentChannelNote(note, key = channelKey()) {
     if (!key) {
       toast('Open a channel first');
       return;
     }
 
     const value = String(note || '').trim();
+    noteDrafts.delete(`channel:${key}`);
 
     if (value) {
       navData.notes[key] = value.slice(0, 2000);
@@ -1516,6 +1537,18 @@
 
   function recordRecentChannel(record) {
     if (!record?.key) return;
+
+    const known = navData.recent.find(item => item?.key === record.key)
+      || navData.favorites[record.key];
+
+    record = {
+      ...record,
+      channelName: preferredName(record.channelName, known?.channelName),
+      serverName: preferredName(
+        record.serverName,
+        known?.serverName || navData.serverFavorites[record.guildId]?.serverName
+      )
+    };
 
     navData.recent = [
       record,
@@ -1538,6 +1571,34 @@
     saveNavigationData();
   }
 
+  // Discord updates its title and sidebar after the URL. Re-read names once it settles.
+  function scheduleRouteNameRefresh(attempt = 0) {
+    clearTimeout(routeNameTimer);
+    const path = location.pathname;
+
+    routeNameTimer = setTimeout(() => {
+      if (location.pathname !== path) return;
+
+      const record = makeCurrentRecord();
+      if (!record) return;
+
+      const before = navData.recent.find(item => item?.key === record.key);
+      if (
+        before?.channelName !== preferredName(record.channelName, before?.channelName)
+        || before?.serverName !== preferredName(record.serverName, before?.serverName)
+      ) {
+        recordRecentChannel(record);
+        if (panel && !panel.hidden && dashboardActiveTab === 'servers' && !panel.contains(document.activeElement)) {
+          renderServerChannelStudio();
+        }
+      }
+
+      if (attempt < 5 && (isPlaceholderName(record.channelName) || (!record.isDM && isPlaceholderName(record.serverName)))) {
+        scheduleRouteNameRefresh(attempt + 1);
+      }
+    }, 1500);
+  }
+
   function trackCurrentDiscordRoute(force = false) {
     const currentPath = location.pathname;
 
@@ -1547,7 +1608,10 @@
     const context = parseDiscordRoute();
     const record = makeCurrentRecord();
 
-    if (record) recordRecentChannel(record);
+    if (record) {
+      recordRecentChannel(record);
+      scheduleRouteNameRefresh();
+    }
 
     maybeAutoApplyServerWorkspace(context);
 
@@ -1703,6 +1767,22 @@
     return item;
   }
 
+  function bindNoteDraft(input, draftKey, savedValue, save) {
+    input.value = noteDrafts.get(draftKey) ?? savedValue;
+    input.title = 'Ctrl+Enter saves';
+
+    input.addEventListener('input', () => {
+      if (input.value === savedValue) noteDrafts.delete(draftKey);
+      else noteDrafts.set(draftKey, input.value);
+    });
+
+    input.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      save();
+    });
+  }
+
   function applyNavigationFilter(container, query) {
     const normalized = String(query || '').trim().toLowerCase();
 
@@ -1779,14 +1859,16 @@
       maxlength: '2000',
       placeholder: 'Local note for this channel…'
     });
-    noteInput.value = currentNote;
+    const noteKey = channelKey(context);
+    const saveNote = () => setCurrentChannelNote(noteInput.value, noteKey);
+    bindNoteDraft(noteInput, `channel:${noteKey}`, currentNote, saveNote);
     noteInput.disabled = !record;
 
     const noteActions = el('div', { class: 'dpt-grid dpt-nav-note-actions' }, [
-      button('Save Note', () => setCurrentChannelNote(noteInput.value)),
+      button('Save Note', saveNote),
       button('Clear Note', () => {
         noteInput.value = '';
-        setCurrentChannelNote('');
+        setCurrentChannelNote('', noteKey);
       }, true)
     ]);
 
@@ -1861,7 +1943,7 @@
           class: 'dpt-nav-group-title',
           text: `Recent Channels (${recentChannels.length})`
         }),
-        button('Clear', clearRecentChannels, true)
+        confirmButton('Clear', clearRecentChannels)
       ]),
       recentList
     ]);
@@ -1962,10 +2044,28 @@
     return content.closest('[role="listitem"], li') || content.parentElement || content;
   }
 
+  // A reply embeds the quoted message's own content element. Never read from it.
+  function queryOwnMessagePart(container, selector) {
+    return [...(container?.querySelectorAll?.(selector) || [])]
+      .find(node => !node.closest('[id^="message-reply-context-"]')) || null;
+  }
+
+  // Discord encodes both IDs as chat-messages-<channel>-<message>.
+  function messageContainerIds(container) {
+    for (const value of [container?.getAttribute?.('data-list-item-id'), container?.id, container?.closest?.('li')?.id]) {
+      const match = String(value || '').match(/chat-messages-(\d{15,25})-(\d{15,25})$/);
+      if (match) return { channelId: match[1], messageId: match[2] };
+    }
+    return null;
+  }
+
   function extractMessageId(container) {
     if (!container) return null;
 
-    const content = container.querySelector?.('[id^="message-content-"]');
+    const ids = messageContainerIds(container);
+    if (ids) return ids.messageId;
+
+    const content = queryOwnMessagePart(container, '[id^="message-content-"]');
     const contentId = content?.id || '';
 
     let match = contentId.match(/message-content-(\d{15,25})$/);
@@ -1998,49 +2098,44 @@
   }
 
   function extractMessageRoute(container, messageId) {
-    const anchors = container?.querySelectorAll?.('a[href*="/channels/"]') || [];
+    const context = parseDiscordRoute();
+    // Threads can show messages from a channel other than the one in the URL.
+    const channelId = messageContainerIds(container)?.channelId || context.channelId;
 
-    for (const anchor of anchors) {
+    if (context.guildId && channelId && messageId) {
+      return {
+        guildId: context.guildId,
+        channelId,
+        messageId,
+        path: `/channels/${context.guildId}/${channelId}/${messageId}`
+      };
+    }
+
+    // Links inside a message may point at other messages, so require a matching ID.
+    for (const anchor of container?.querySelectorAll?.('a[href*="/channels/"]') || []) {
       try {
         const url = new URL(anchor.href, location.origin);
-        const match = url.pathname.match(
-          /^\/channels\/(@me|\d+)\/(\d+)\/(\d+)$/
-        );
+        const match = url.pathname.match(/^\/channels\/(@me|\d+)\/(\d+)\/(\d+)$/);
 
-        if (match) {
-          return {
-            guildId: match[1],
-            channelId: match[2],
-            messageId: match[3],
-            path: url.pathname
-          };
+        if (match && match[3] === messageId) {
+          return { guildId: match[1], channelId: match[2], messageId, path: url.pathname };
         }
       } catch {}
     }
 
-    const context = parseDiscordRoute();
-
-    if (context.channelId && messageId) {
-      return {
-        guildId: context.guildId,
-        channelId: context.channelId,
-        messageId,
-        path: `/channels/${context.guildId}/${context.channelId}/${messageId}`
-      };
-    }
-
-    return {
-      guildId: context.guildId,
-      channelId: context.channelId,
-      messageId,
-      path: null
-    };
+    return { guildId: context.guildId, channelId, messageId, path: null };
   }
 
   function extractMessageAuthor(container) {
     if (!container) return 'Unknown author';
 
-    const username = container.querySelector?.('[id^="message-username-"]');
+    // Consecutive messages omit the header but still reference its username element.
+    const labelled = container.matches?.('[aria-labelledby*="message-username-"]')
+      ? container
+      : queryOwnMessagePart(container, '[aria-labelledby*="message-username-"]');
+    const labelId = labelled?.getAttribute('aria-labelledby').match(/message-username-\d+/)?.[0];
+    const username = queryOwnMessagePart(container, '[id^="message-username-"]')
+      || (labelId ? document.getElementById(labelId) : null);
     if (username) {
       const value = cleanLabel(
         username.getAttribute('aria-label')
@@ -2087,7 +2182,7 @@
       ? container.querySelector?.(`#message-content-${CSS.escape(messageId)}`)
       : null;
 
-    const content = exact || container.querySelector?.('[id^="message-content-"]');
+    const content = exact || (messageId ? null : queryOwnMessagePart(container, '[id^="message-content-"]'));
 
     return String(content?.innerText || content?.textContent || '')
       .replace(/\u200b/g, '')
@@ -2323,6 +2418,8 @@
     document.addEventListener('keydown', event => {
       if (messagePickMode && event.key === 'Escape') {
         event.preventDefault();
+        // Discord marks the channel as read on Escape.
+        event.stopImmediatePropagation();
         cancelMessagePickMode(true);
       }
     }, true);
@@ -3209,7 +3306,7 @@
           text: `${favoriteCount} favorites • showing ${saved.length}`
         })
       ]),
-      button('Clear All', clearSavedMessages, true)
+      confirmButton('Clear All', clearSavedMessages)
     ]);
 
     const libraryControls = el('div', { class: 'dpt-message2-library-controls' }, [
@@ -3382,6 +3479,16 @@
     }
   }
 
+  function isDiscordInterfaceImage(url) {
+    try {
+      const parsed = new URL(url, location.origin);
+      return /(^|\.)(discordapp\.(com|net)|discord\.com)$/.test(parsed.hostname)
+        && /\/(?:avatars|emojis|role-icons|clan-badges|guild-tag-badges|badge-icons|avatar-decoration-presets|assets)\//.test(parsed.pathname);
+    } catch {
+      return false;
+    }
+  }
+
   function safeHttpUrl(value) {
     try {
       const url = new URL(value, location.origin);
@@ -3392,22 +3499,24 @@
   }
 
   function extractSelectedMediaItems() {
-    if (!selectedMessageElement?.isConnected) return [];
-
-    const container = selectedMessageElement;
+    // Discord unmounts messages while scrolling; stored attachment links still work.
+    const container = selectedMessageElement?.isConnected ? selectedMessageElement : null;
     const items = new Map();
 
     const add = (url, type = null, metadata = {}) => {
       const href = safeHttpUrl(url);
       if (!href) return;
 
-      const finalType = type || inferMediaType(href);
-      const key = href;
-
+      // The CDN link and its resized preview are the same attachment.
+      const attachment = isDiscordAttachmentUrl(href);
+      const key = attachment ? new URL(href).pathname : href;
       const previous = items.get(key) || {};
+      const inferred = inferMediaType(href);
+      const original = attachment && new URL(href).hostname === 'cdn.discordapp.com';
+
       items.set(key, {
-        url: href,
-        type: finalType,
+        url: previous.url && !original ? previous.url : href,
+        type: attachment && inferred !== 'file' ? inferred : (type || previous.type || inferred),
         filename: metadata.filename || previous.filename || mediaFilename(href),
         width: metadata.width || previous.width || 0,
         height: metadata.height || previous.height || 0,
@@ -3416,9 +3525,9 @@
       });
     };
 
-    container.querySelectorAll?.('img[src]').forEach(img => {
+    container?.querySelectorAll?.('img[src]').forEach(img => {
       const src = img.currentSrc || img.src;
-      if (!src) return;
+      if (!src || isDiscordInterfaceImage(src)) return;
 
       // Ignore tiny avatar/emoji-like images.
       const width = Number(img.naturalWidth || img.width || 0);
@@ -3432,7 +3541,7 @@
       });
     });
 
-    container.querySelectorAll?.('video').forEach(video => {
+    container?.querySelectorAll?.('video').forEach(video => {
       const src = video.currentSrc || video.src || video.querySelector('source[src]')?.src;
       if (!src) return;
 
@@ -3444,7 +3553,7 @@
       });
     });
 
-    container.querySelectorAll?.('audio').forEach(audio => {
+    container?.querySelectorAll?.('audio').forEach(audio => {
       const src = audio.currentSrc || audio.src || audio.querySelector('source[src]')?.src;
       if (!src) return;
 
@@ -3454,7 +3563,7 @@
       });
     });
 
-    container.querySelectorAll?.('a[href]').forEach(anchor => {
+    container?.querySelectorAll?.('a[href]').forEach(anchor => {
       const href = safeHttpUrl(anchor.href);
       if (!href) return;
 
@@ -3482,9 +3591,10 @@
     if (!Number.isFinite(value) || value <= 0) return '';
 
     const total = Math.floor(value);
-    const mins = Math.floor(total / 60);
-    const secs = total % 60;
-    return `${mins}:${String(secs).padStart(2, '0')}`;
+    const hours = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = String(total % 60).padStart(2, '0');
+    return hours ? `${hours}:${String(mins).padStart(2, '0')}:${secs}` : `${mins}:${secs}`;
   }
 
   function mediaTypeCount(items, type) {
@@ -3595,14 +3705,10 @@
     }
 
     mediaData.saved[key] = {
-      ...item,
+      // Inspected media may belong to an earlier message than the selected one.
+      ...mediaItemWithMessageContext(item),
       key,
       favorite: false,
-      messageLink: selectedMessage?.link || '',
-      messageId: selectedMessage?.messageId || '',
-      author: selectedMessage?.author || '',
-      serverName: selectedMessage?.serverName || '',
-      channelName: selectedMessage?.channelName || '',
       savedAt: Date.now()
     };
 
@@ -4234,7 +4340,7 @@
           text: `${favoriteCount} favorites • showing ${saved.length}`
         })
       ]),
-      button('Clear All', clearMediaBookmarks, true)
+      confirmButton('Clear All', clearMediaBookmarks)
     ]);
 
     const libraryControls = el('div', {
@@ -4718,12 +4824,7 @@
         title: 'Discord PowerTools Focus Timer'
       });
 
-      badge.addEventListener('click', () => {
-        if (!panel) return;
-        panel.hidden = false;
-        setDashboardTab('focus', { scroll: false, instant: true });
-        renderFocusProductivityCenter();
-      });
+      badge.addEventListener('click', () => openPanel('focus'));
 
       document.body.appendChild(badge);
     }
@@ -4925,17 +5026,16 @@
     updateFocusTimerUI();
   }
 
+  // event.code keeps shortcuts working on layouts where Alt+Shift types a symbol.
+  function matchesShortcut(event, letter) {
+    return event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.repeat
+      && (event.code === `Key${letter}` || String(event.key || '').toUpperCase() === letter);
+  }
+
   function installFocusShortcut() {
     document.addEventListener('keydown', event => {
       if (!focusData.shortcutEnabled || !powerToolsActive() || stableSafeModeActive()) return;
-      if (!(event.altKey && event.shiftKey && event.key.toLowerCase() === 'f')) return;
-
-      const target = event.target;
-      const typing = target instanceof HTMLInputElement
-        || target instanceof HTMLTextAreaElement
-        || target?.isContentEditable;
-
-      if (typing) return;
+      if (!matchesShortcut(event, 'F')) return;
 
       event.preventDefault();
       toggleFocusMode();
@@ -5329,7 +5429,7 @@
         renderNitroCosmeticPreview();
         toast('Purple Dragon avatar applied');
       }),
-      button('Reset Preview', resetNitroCosmeticPreview, true)
+      confirmButton('Reset Preview', resetNitroCosmeticPreview)
     ]);
 
     const cosmetics = el('div', {}, [
@@ -5580,6 +5680,11 @@
       return;
     }
 
+    // Drop media Discord has already removed so it can be garbage collected.
+    for (const media of notificationMutedMedia) {
+      if (!media.isConnected) notificationMutedMedia.delete(media);
+    }
+
     document.querySelectorAll('audio,video').forEach(media => {
       try {
         if (!(media instanceof HTMLMediaElement)) return;
@@ -5776,12 +5881,7 @@
         title: 'Discord PowerTools Notification Control'
       });
 
-      badge.addEventListener('click', () => {
-        if (!panel) return;
-        panel.hidden = false;
-        setDashboardTab('notifications', { scroll: false, instant: true });
-        renderNotificationControl();
-      });
+      badge.addEventListener('click', () => openPanel('notifications'));
 
       document.body.appendChild(badge);
     }
@@ -6014,7 +6114,7 @@
         toast('Notification snapshot refreshed');
       }),
       button('Copy Control Config', () => copyText(JSON.stringify(notificationData, null, 2))),
-      button('Reset Notification Control', resetNotificationControl, true)
+      confirmButton('Reset Notification Control', resetNotificationControl)
     ]);
 
     container.replaceChildren(
@@ -6079,27 +6179,27 @@
     renderPrivacyTrackingControl();
   }
 
-  function isTrackingParam(name) {
-    const key = String(name || '').toLowerCase();
+  // Click identifiers only. Generic names such as "tracking" can be parcel numbers.
+  const TRACKING_PARAMS = new Set([
+    'fbclid', 'gclid', 'gclsrc', 'gbraid', 'wbraid', 'dclid', 'msclkid', 'yclid', 'twclid', 'ttclid',
+    'mc_cid', 'mc_eid', 'click_id', 'igshid', 'igsh', 'mkt_tok', '_hsenc', '_hsmi'
+  ]);
 
-    return (
-      key.startsWith('utm_')
-      || key === 'fbclid'
-      || key === 'gclid'
-      || key === 'dclid'
-      || key === 'msclkid'
-      || key === 'mc_cid'
-      || key === 'mc_eid'
-      || key === 'ref'
-      || key === 'referrer'
-      || key === 'source'
-      || key === 'campaign'
-      || key === 'tracking'
-      || key === 'tracking_id'
-      || key === 'click_id'
-      || key === 'igshid'
-      || key === 'si'
-    );
+  function isTrackingParam(name, hostname = '') {
+    const key = String(name || '').toLowerCase();
+    const host = String(hostname || '').toLowerCase();
+    const onHost = pattern => pattern.test(host);
+
+    if (key.startsWith('utm_')) return true;
+    if (TRACKING_PARAMS.has(key)) return true;
+
+    // Short names mean different things elsewhere, so match them per site.
+    if (key === 'si') return onHost(/(^|\.)(youtube\.com|youtu\.be|spotify\.com)$/);
+    // Code hosts use these to select a branch or file view.
+    if (['ref', 'source', 'referrer', 'campaign'].includes(key)) {
+      return !onHost(/(^|\.)(github\.com|githubusercontent\.com|gitlab\.com|bitbucket\.org|codeberg\.org)$/);
+    }
+    return false;
   }
 
   function sanitizeUrl(value, countStat = false, force = false) {
@@ -6115,7 +6215,7 @@
 
       if (active && privacyData.stripTrackingParams) {
         for (const key of [...url.searchParams.keys()]) {
-          if (isTrackingParam(key)) url.searchParams.delete(key);
+          if (isTrackingParam(key, url.hostname)) url.searchParams.delete(key);
         }
       }
 
@@ -6175,9 +6275,13 @@
     const output = source.replace(
       /https?:\/\/[^\s<>"')\]]+/gi,
       match => {
-        const clean = sanitizeUrl(match, false, force);
-        if (clean && clean !== match) changed = true;
-        return clean || match;
+        // Sentence punctuation after a link is not part of it.
+        const tail = match.match(/[.,;:!?]+$/)?.[0] || '';
+        const link = tail ? match.slice(0, -tail.length) : match;
+        const clean = sanitizeUrl(link, false, force);
+        if (!clean || clean === safeHttpUrl(link)) return match;
+        changed = true;
+        return clean + tail;
       }
     );
 
@@ -6245,6 +6349,7 @@
       if (shouldBlockPrivacyRequest(input)) {
         privacyData.blockedCount += 1;
         savePrivacyData();
+        updatePrivacyBadge();
 
         return Promise.resolve(
           new Response(null, {
@@ -6282,6 +6387,7 @@
         if (blockAnalytics || blockErrors) {
           privacyData.blockedCount += 1;
           savePrivacyData();
+          updatePrivacyBadge();
           return true;
         }
 
@@ -6434,12 +6540,7 @@
         title: 'Discord PowerTools Privacy Control'
       });
 
-      badge.addEventListener('click', () => {
-        if (!panel) return;
-        panel.hidden = false;
-        setDashboardTab('privacy', { scroll: false, instant: true });
-        renderPrivacyTrackingControl();
-      });
+      badge.addEventListener('click', () => openPanel('privacy'));
 
       document.body.appendChild(badge);
     }
@@ -6578,7 +6679,7 @@
         updatePrivacyBadge();
         toast('Privacy counters reset');
       }),
-      button('Reset Privacy Control', resetPrivacyControl, true)
+      confirmButton('Reset Privacy Control', resetPrivacyControl)
     ]);
 
     const metrics = el('div', { class: 'dpt-privacy-metrics' }, [
@@ -7072,12 +7173,7 @@ function applyPerformance2State() {
         title: 'Discord PowerTools Performance+ 2.0'
       });
 
-      badge.addEventListener('click', () => {
-        if (!panel) return;
-        panel.hidden = false;
-        setDashboardTab('performance2', { scroll: false, instant: true });
-        renderPerformance2Center();
-      });
+      badge.addEventListener('click', () => openPanel('performance2'));
 
       document.body.appendChild(badge);
     }
@@ -7794,6 +7890,228 @@ function applyPerformance2State() {
     };
   }
 
+  function backupText(value, limit = 4000) {
+    return typeof value === 'string' || typeof value === 'number' ? String(value).slice(0, limit) : '';
+  }
+
+  function backupTextList(value) {
+    return Array.isArray(value) ? value.map(item => backupText(item, 20000)).filter(Boolean).slice(0, 200) : [];
+  }
+
+  function backupChannelPath(value) {
+    const path = backupText(value);
+    return /^\/channels\/(?:@me|\d+)(?:\/\d+){0,2}$/.test(path) ? path : '';
+  }
+
+  function backupEntries(value) {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.entries(value).filter(([, item]) => item && typeof item === 'object')
+      : [];
+  }
+
+  function backupChannel(item) {
+    const path = backupChannelPath(item?.path);
+    if (!path) return null;
+    const [, guildId, channelId = ''] = path.split('/').filter(Boolean);
+
+    return {
+      key: `${guildId}:${channelId}`,
+      guildId,
+      channelId,
+      path,
+      channelName: backupText(item.channelName, 120),
+      serverName: backupText(item.serverName, 120),
+      isDM: guildId === '@me',
+      visitedAt: Math.max(0, finiteNumber(item.visitedAt)),
+      pinnedAt: Math.max(0, finiteNumber(item.pinnedAt)),
+      addedAt: Math.max(0, finiteNumber(item.addedAt))
+    };
+  }
+
+  function backupMessage(key, item) {
+    const path = backupChannelPath(item.path);
+
+    return {
+      key,
+      guildId: backupText(item.guildId, 40),
+      channelId: backupText(item.channelId, 40),
+      messageId: backupText(item.messageId, 40),
+      path,
+      link: path ? `${location.origin}${path}` : '',
+      author: backupText(item.author, 200),
+      text: backupText(item.text, 20000),
+      timestampIso: backupText(item.timestampIso, 80),
+      timestampDisplay: backupText(item.timestampDisplay, 120),
+      serverName: backupText(item.serverName, 120),
+      channelName: backupText(item.channelName, 120),
+      links: backupTextList(item.links).filter(safeHttpUrl),
+      attachments: backupTextList(item.attachments).filter(safeHttpUrl),
+      codeBlocks: backupTextList(item.codeBlocks),
+      mentions: backupTextList(item.mentions),
+      lineCount: Math.max(0, finiteNumber(item.lineCount)),
+      favorite: item.favorite === true,
+      savedAt: Math.max(0, finiteNumber(item.savedAt))
+    };
+  }
+
+  function backupMedia(item) {
+    const url = typeof item.url === 'string' ? safeHttpUrl(item.url) : '';
+    if (!url) return null;
+
+    return {
+      key: url,
+      url,
+      type: ['image', 'video', 'audio'].includes(item.type) ? item.type : 'file',
+      filename: backupText(item.filename, 300) || mediaFilename(url),
+      width: Math.max(0, finiteNumber(item.width)),
+      height: Math.max(0, finiteNumber(item.height)),
+      duration: Math.max(0, finiteNumber(item.duration)),
+      source: backupText(item.source, 40),
+      messageLink: item.messageLink && typeof item.messageLink === 'string' ? safeHttpUrl(item.messageLink) : '',
+      messageId: backupText(item.messageId, 40),
+      author: backupText(item.author, 200),
+      serverName: backupText(item.serverName, 120),
+      channelName: backupText(item.channelName, 120),
+      favorite: item.favorite === true,
+      savedAt: Math.max(0, finiteNumber(item.savedAt))
+    };
+  }
+
+  function parseBackup(text) {
+    // Drop keys that could reach an object's prototype before anything reads them.
+    const data = JSON.parse(String(text), (key, value) =>
+      ['__proto__', 'constructor', 'prototype'].includes(key) ? undefined : value
+    );
+
+    if (!data || typeof data !== 'object' || data.product !== 'Discord PowerTools') {
+      throw new Error('Not a Discord PowerTools snapshot');
+    }
+
+    return data;
+  }
+
+  // Adds missing records and applies configuration. Existing records always win.
+  function applyBackup(data) {
+    let added = 0;
+    let skipped = 0;
+
+    const merge = (target, entries, limit = Infinity) => {
+      for (const [key, value] of entries) {
+        if (!value || Object.prototype.hasOwnProperty.call(target, key)) continue;
+        if (Object.keys(target).length >= limit) {
+          skipped++;
+          continue;
+        }
+        target[key] = value;
+        added++;
+      }
+    };
+
+    const newest = entries => entries
+      .filter(([, item]) => item)
+      .sort((a, b) => b[1].savedAt - a[1].savedAt);
+
+    merge(messageData.saved, newest(backupEntries(data.messages?.saved)
+      .map(([key, item]) => [key, backupMessage(key, item)])), 100);
+
+    merge(mediaData.saved, newest(backupEntries(data.media?.saved)
+      .map(([, item]) => backupMedia(item))
+      .filter(Boolean)
+      .map(item => [item.key, item])), 100);
+
+    const nav = normalizeNavigationData(data.serverChannel);
+    const channels = value => backupEntries(value)
+      .map(([, item]) => backupChannel(item))
+      .filter(item => item?.channelId)
+      .map(item => [item.key, item]);
+
+    merge(navData.favorites, channels(nav.favorites));
+    merge(navData.serverFavorites, backupEntries(nav.serverFavorites)
+      .map(([, item]) => backupChannel(item))
+      .filter(item => item && !item.isDM)
+      .map(item => [item.guildId, item]));
+    merge(navData.notes, Object.entries(nav.notes)
+      .filter(([key, note]) => /^(?:@me|\d+):\d+$/.test(key) && backupText(note))
+      .map(([key, note]) => [key, backupText(note, 2000)]));
+    merge(navData.serverWorkspaces, Object.entries(nav.serverWorkspaces).map(([id, record]) => [id, {
+      ...record,
+      quickChannels: Object.fromEntries(channels(record.quickChannels).slice(0, 12)),
+      startChannel: backupChannel(record.startChannel)
+    }]));
+
+    merge(workspaceData.customProfiles, Object.entries(normalizeWorkspaceData(data.workspaceProfiles).customProfiles)
+      .filter(([id]) => id.startsWith('custom:')), 12);
+
+    saveMessageData();
+    saveMediaData();
+    saveNavigationData();
+
+    // Configuration only: running timers, snoozes and counters stay as they are here.
+    const without = (source, keys) => Object.fromEntries(
+      Object.entries(source && typeof source === 'object' ? source : {}).filter(([key]) => !keys.includes(key))
+    );
+
+    applyWorkspaceBundle({
+      settings: normalizeSettings({ ...settings, ...without(data.settings, ['enabled']) }),
+      focus: without(data.focus, ['timerMode', 'timerEndAt', 'timerRunning', 'pausedRemainingMs', 'completedFocusSessions', 'totalFocusMinutes']),
+      notification: without(data.notifications, ['snoozeUntil']),
+      privacy: without(data.privacy, ['blockedCount', 'sanitizedCount']),
+      performance2: without(data.performance2, ['imageOptimizedCount', 'tuneCount']),
+      nitroCosmetic: without(data.nitroCosmetic, ['avatarData', 'bannerData'])
+    }, 'Snapshot');
+
+    return { added, skipped };
+  }
+
+  function chooseBackupFile() {
+    const input = el('input', { type: 'file', accept: 'application/json,.json' });
+
+    input.addEventListener('change', async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+
+      try {
+        if (file.size > 20 * 1024 * 1024) throw new Error('File is larger than 20 MB');
+        pendingImport = { name: file.name, data: parseBackup(await file.text()) };
+        renderStableReleaseCenter();
+      } catch (error) {
+        pendingImport = null;
+        toast(error instanceof SyntaxError ? 'That file is not valid JSON' : `Import failed: ${error.message}`);
+      }
+    });
+
+    input.click();
+  }
+
+  function renderPendingImport() {
+    const { name, data } = pendingImport;
+    const count = value => backupEntries(value).length;
+    const finish = () => {
+      pendingImport = null;
+      renderStableReleaseCenter();
+    };
+
+    return el('div', { class: 'dpt-stable-note', role: 'status' }, [
+      el('div', {
+        text: `Import ${name}? It contains ${count(data.messages?.saved)} saved messages, ${count(data.media?.saved)} media bookmarks and ${count(data.workspaceProfiles?.customProfiles)} profiles. Your settings will be replaced. Records you already have are kept.`
+      }),
+      el('div', { class: 'dpt-grid dpt-stable-actions' }, [
+        button('Import Now', () => {
+          try {
+            const { added, skipped } = applyBackup(data);
+            finish();
+            toast(`Snapshot imported: ${added} record${added === 1 ? '' : 's'} added${skipped ? `, ${skipped} skipped because the library is full` : ''}`);
+          } catch (error) {
+            recordRuntimeIssue('Snapshot import', error);
+            finish();
+            toast('Import stopped because of an unexpected error. See the system report.');
+          }
+        }),
+        button('Cancel', finish)
+      ])
+    ]);
+  }
+
   function activateStableSafeMode() {
     // Safe Mode is an overlay, not a destructive settings rewrite.
     stableRelease.safeMode = true;
@@ -7892,6 +8210,7 @@ function applyPerformance2State() {
       button('Copy System Report', () => copyText(stableSystemReportText())),
       button('Copy Full Backup', () => copyText(JSON.stringify(stableBackupObject(), null, 2))),
       button('Download JSON Snapshot', downloadLocalSnapshot),
+      button('Import JSON Snapshot', chooseBackupFile),
       button(
         stableRelease.safeMode ? 'Exit Safe Mode' : 'Enable Safe Mode',
         stableRelease.safeMode ? exitStableSafeMode : activateStableSafeMode,
@@ -7912,6 +8231,7 @@ function applyPerformance2State() {
       el('div', { class: 'dpt-nav-group-title', text: 'System Health' }),
       renderStableHealthList(health),
       actions,
+      ...(pendingImport ? [renderPendingImport()] : []),
       recoveryNote
     );
   }
@@ -8651,10 +8971,9 @@ function applyPerformance2State() {
     );
     duplicate.classList.add('dpt-nav-mini');
 
-    const remove = button(
+    const remove = confirmButton(
       'Delete',
-      () => deleteCustomWorkspaceProfile(profile.id),
-      true
+      () => deleteCustomWorkspaceProfile(profile.id)
     );
     remove.classList.add('dpt-nav-mini');
 
@@ -9330,8 +9649,7 @@ function applyPerformance2State() {
   function focusSmartSearchCenter(selectText = false) {
     if (!panel) return;
 
-    panel.hidden = false;
-    setDashboardTab('search', { scroll: false, instant: true });
+    openPanel('search');
 
     const input = panel.querySelector('[data-smart-search-input]');
     if (!input) return;
@@ -9346,14 +9664,7 @@ function applyPerformance2State() {
   function installSmartSearchShortcut() {
     document.addEventListener('keydown', event => {
       if (!smartSearchData.shortcutEnabled || !powerToolsActive()) return;
-      if (!(event.altKey && event.shiftKey && event.key.toLowerCase() === 'j')) return;
-
-      const target = event.target;
-      const typing = target instanceof HTMLInputElement
-        || target instanceof HTMLTextAreaElement
-        || target?.isContentEditable;
-
-      if (typing) return;
+      if (!matchesShortcut(event, 'J')) return;
 
       event.preventDefault();
       focusSmartSearchCenter(true);
@@ -9381,7 +9692,7 @@ function applyPerformance2State() {
         }),
         el('div', {
           class: 'dpt-smart-status-sub',
-          text: `${counts.all} local items indexed • Alt+Shift+J opens search`
+          text: `${counts.all} local items indexed • Alt+Shift+J opens search • ↑↓ then Enter`
         })
       ]),
       el('span', {
@@ -9404,7 +9715,19 @@ function applyPerformance2State() {
     const resultsWrap = el('div', { class: 'dpt-smart-results' });
     const meta = el('div', { class: 'dpt-smart-meta' });
 
+    let selectedIndex = 0;
+
+    const selectResult = index => {
+      const nodes = [...resultsWrap.querySelectorAll('.dpt-smart-result')];
+      if (!nodes.length) return;
+
+      selectedIndex = (index + nodes.length) % nodes.length;
+      nodes.forEach((node, i) => node.classList.toggle('selected', i === selectedIndex));
+      nodes[selectedIndex].scrollIntoView?.({ block: 'nearest' });
+    };
+
     const refreshResults = () => {
+      selectedIndex = 0;
       const query = searchInput.value;
       const results = runSmartSearch(query, smartSearchCurrentFilter);
 
@@ -9423,6 +9746,7 @@ function applyPerformance2State() {
       resultsWrap.replaceChildren(
         ...results.map((result, index) => smartSearchResultNode(result, index))
       );
+      resultsWrap.firstElementChild.classList.add('selected');
     };
 
     searchInput.addEventListener('input', () => {
@@ -9435,8 +9759,14 @@ function applyPerformance2State() {
     });
 
     searchInput.addEventListener('keydown', event => {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        selectResult(selectedIndex + (event.key === 'ArrowDown' ? 1 : -1));
+        return;
+      }
+
       if (event.key === 'Enter') {
-        const first = smartSearchLastResults[0];
+        const first = smartSearchLastResults[selectedIndex];
         if (!first) return;
 
         event.preventDefault();
@@ -10075,18 +10405,17 @@ function applyPerformance2State() {
 
   function startObserver() {
     if (!document.documentElement) return;
-    observer.disconnect();
-
     const focusNeedsObserver = effectiveFocusMode() && focusData.hideActivity;
 
-    if (
-      powerToolsActive()
-      && (
-        settings.performancePlus
-        || performance2?.enabled
-        || focusNeedsObserver
-      )
-    ) {
+    const needed = powerToolsActive()
+      && (settings.performancePlus || performance2.enabled || focusNeedsObserver);
+
+    if (needed === observerActive) return;
+    observerActive = needed;
+
+    if (!needed) {
+      observer.disconnect();
+    } else {
       observer.observe(document.documentElement, {
         childList: true,
         subtree: true
@@ -10490,6 +10819,36 @@ function applyPerformance2State() {
     return control;
   }
 
+  // Destructive actions need a deliberate second click within a few seconds.
+  function confirmButton(text, onConfirm, disabled = false) {
+    let armedAt = 0;
+    let timer = 0;
+
+    const disarm = () => {
+      clearTimeout(timer);
+      armedAt = 0;
+      control.textContent = text;
+      control.classList.remove('dpt-confirming');
+    };
+
+    const control = button(text, () => {
+      if (!armedAt) {
+        armedAt = Date.now();
+        control.textContent = 'Confirm?';
+        control.classList.add('dpt-confirming');
+        timer = setTimeout(disarm, 4000);
+        return;
+      }
+
+      // Ignore the second half of an accidental double click.
+      if (Date.now() - armedAt < 400) return;
+      disarm();
+      onConfirm();
+    }, true, disabled);
+
+    return control;
+  }
+
   async function copyText(text) {
     const value = String(text ?? '');
 
@@ -10524,6 +10883,7 @@ function applyPerformance2State() {
   }
 
   function toast(message) {
+    if (!document.body) return;
     let t = document.getElementById('dpt-toast');
     if (!t) {
       t = el('div', { id: 'dpt-toast', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
@@ -10532,7 +10892,7 @@ function applyPerformance2State() {
     t.textContent = message;
     t.classList.add('show');
     clearTimeout(t._timer);
-    t._timer = setTimeout(() => t.classList.remove('show'), 1400);
+    t._timer = setTimeout(() => t.classList.remove('show'), Math.min(7000, 1400 + String(message).length * 35));
   }
 
   function savePanelPosition(x, y) {
@@ -10540,7 +10900,8 @@ function applyPerformance2State() {
   }
 
   function clampPanelToViewport() {
-    if (!panel) return;
+    // A hidden panel measures 0×0, which would pin it to the top-left corner.
+    if (!panel || panel.hidden) return;
 
     const rect = panel.getBoundingClientRect();
     const maxX = Math.max(8, window.innerWidth - Math.min(rect.width || 360, window.innerWidth - 16) - 8);
@@ -10687,7 +11048,8 @@ function applyPerformance2State() {
     let offsetY = 0;
 
     handle.addEventListener('pointerdown', e => {
-      if (e.button !== 0) return;
+      // Capturing the pointer would redirect the close button's click to the header.
+      if (e.button !== 0 || e.target.closest?.('button')) return;
       dragging = true;
       const r = panel.getBoundingClientRect();
       offsetX = e.clientX - r.left;
@@ -10788,6 +11150,7 @@ function applyPerformance2State() {
           0 20px 52px rgba(0,0,0,.48),
           0 0 24px var(--dpt-accent-soft,rgba(168,85,247,.16));
       }
+      #dpt-panel, #dpt-panel * { scrollbar-width:thin; scrollbar-color:var(--dpt-border-strong,#6d28d9) transparent; }
       #dpt-panel[hidden] { display:none !important; }
       #dpt-panel :focus-visible, #dpt-launcher:focus-visible {
         outline: 2px solid var(--dpt-accent, #a855f7);
@@ -13868,6 +14231,9 @@ function applyPerformance2State() {
 
       .dpt-foot { font-size:10px; color:var(--dpt-muted,#7f8791); padding:10px 15px 13px; }
 
+      #dpt-panel .dpt-smart-result.selected { outline:2px solid var(--dpt-accent,#a855f7); outline-offset:-2px; }
+      #dpt-panel .dpt-btn.dpt-confirming { outline:2px solid #ef4444; outline-offset:-2px; }
+
       #dpt-toast {
         position:fixed; left:50%; bottom:30px; z-index:2147483647;
         transform:translate(-50%,12px);
@@ -13898,6 +14264,46 @@ function applyPerformance2State() {
     (document.head || document.documentElement).appendChild(style);
   }
 
+  function openPanel(tabId = dashboardActiveTab) {
+    if (!panel) return;
+
+    const wasHidden = panel.hidden;
+    panel.hidden = false;
+    launcher?.setAttribute('aria-expanded', 'true');
+    if (wasHidden) restorePanelPosition();
+
+    setDashboardTab(tabId, { scroll: false, instant: true });
+    updateStats();
+  }
+
+  function closePanel() {
+    if (!panel) return;
+
+    panel.hidden = true;
+    launcher?.setAttribute('aria-expanded', 'false');
+    launcher?.focus();
+  }
+
+  function togglePanel() {
+    if (!panel) return;
+
+    if (panel.hidden) {
+      openPanel();
+      panel.querySelector('[role="tab"][aria-selected="true"]')?.focus();
+    } else {
+      closePanel();
+    }
+  }
+
+  function installDashboardShortcut() {
+    // Available while PowerTools is off so the master switch stays reachable.
+    document.addEventListener('keydown', event => {
+      if (!matchesShortcut(event, 'P')) return;
+      event.preventDefault();
+      togglePanel();
+    }, true);
+  }
+
   function buildUI() {
     if (!document.body) return;
     if (uiBuilt || document.getElementById('dpt-panel') || document.getElementById('dpt-launcher')) {
@@ -13914,7 +14320,7 @@ function applyPerformance2State() {
       type: 'button',
       'aria-controls': 'dpt-panel',
       'aria-expanded': 'false',
-      title: 'Discord PowerTools — drag to move, click to open',
+      title: 'Discord PowerTools — drag to move, click or Alt+Shift+P to open',
       'aria-label': 'Discord PowerTools'
     }, [
       el('img', {
@@ -13928,7 +14334,7 @@ function applyPerformance2State() {
       el('div', { class: 'dpt-title' }, [
         el('div', {}, [
           el('strong', { text: 'Discord PowerTools' }),
-          el('div', { class: 'dpt-version', text: `v${VERSION} • Reliability & Accessibility` })
+          el('div', { class: 'dpt-version', text: `v${VERSION} • Fixes & Quality of Life` })
         ]),
         el('button', { class: 'dpt-close', type: 'button', text: '×', title: 'Close', 'aria-label': 'Close PowerTools' })
       ])
@@ -14111,9 +14517,9 @@ function applyPerformance2State() {
         el('div', { class: 'dpt-section-title', text: 'Quick Tools' }),
         el('div', { class: 'dpt-grid' }, [
           button('Copy Page Link', () => copyText(location.href)),
-          button('Open DMs', () => location.assign('https://discord.com/channels/@me')),
+          button('Open DMs', () => navigateToDiscordPath('/channels/@me')),
           button('Reload Discord', () => location.reload()),
-          button('Reset Settings', () => {
+          confirmButton('Reset Settings', () => {
             settings = { ...defaults };
             saveSettings();
             applySettings();
@@ -14121,7 +14527,7 @@ function applyPerformance2State() {
             restorePanelPosition();
             restoreLauncherPosition();
             toast('PowerTools settings reset');
-          }, true)
+          })
         ])
       ]),
 
@@ -14171,32 +14577,17 @@ function applyPerformance2State() {
         return;
       }
 
-      panel.hidden = !panel.hidden;
-      launcher.setAttribute('aria-expanded', String(!panel.hidden));
-
-      if (!panel.hidden) {
-        restorePanelPosition();
-        updateUI();
-        setDashboardTab(dashboardActiveTab, { scroll: false, instant: true });
-        updateStats();
-        panel.querySelector('[role="tab"][aria-selected="true"]')?.focus();
-      }
+      togglePanel();
     });
 
     panel.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       event.preventDefault();
       event.stopPropagation();
-      panel.hidden = true;
-      launcher.setAttribute('aria-expanded', 'false');
-      launcher.focus();
+      closePanel();
     });
 
-    header.querySelector('.dpt-close').addEventListener('click', () => {
-      panel.hidden = true;
-      launcher.setAttribute('aria-expanded', 'false');
-      launcher.focus();
-    });
+    header.querySelector('.dpt-close').addEventListener('click', closePanel);
 
     makeLauncherDraggable();
     restoreLauncherPosition();
@@ -14268,7 +14659,35 @@ function applyPerformance2State() {
     updateStats();
   }
 
+  // Each tab keeps its own copy of saved records. Reload them when this tab is used
+  // again so its next save cannot erase something saved from another Discord tab.
+  function refreshSharedRecords() {
+    let changed = false;
+
+    const sync = (key, load, current, assign) => {
+      if (unsavedKeys.has(key) || !readStoredValue(key, null)) return;
+      const next = load();
+      if (JSON.stringify(next) === JSON.stringify(current)) return;
+      assign(next);
+      changed = true;
+    };
+
+    sync(NAV_DATA_KEY, loadNavigationData, navData, next => { navData = next; });
+    sync(MESSAGE_DATA_KEY, loadMessageData, messageData, next => { messageData = next; });
+    sync(MEDIA_DATA_KEY, loadMediaData, mediaData, next => { mediaData = next; });
+    sync(WORKSPACE_DATA_KEY, loadWorkspaceData, workspaceData, next => { workspaceData = next; });
+
+    if (changed && panel && !panel.hidden) updateUI();
+  }
+
+  window.addEventListener('focus', () => safeRender('Shared records', refreshSharedRecords));
+
   document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && bootStarted) {
+      safeRender('Shared records', refreshSharedRecords);
+      trackCurrentDiscordRoute(false);
+    }
+
     if (settings.enabled && settings.fpsMeter) {
       if (document.hidden) {
         publishFPS('FPS: paused');
@@ -14279,7 +14698,6 @@ function applyPerformance2State() {
         fpsPrevFrame = 0;
         fpsSamples = [];
         startFPS();
-        trackCurrentDiscordRoute(true);
       }
     }
   });
@@ -14292,6 +14710,7 @@ function applyPerformance2State() {
     applySettings();
     startRouteTracker();
     installMessagePicker();
+    installDashboardShortcut();
     installFocusShortcut();
     installSmartSearchShortcut();
     startFocusTicker();

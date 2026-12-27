@@ -57,7 +57,7 @@ function setup(values = {}, failStorage = false) {
   w.URL.revokeObjectURL = url => {revoked = url === 'blob:local-test';};
   w.HTMLAnchorElement.prototype.click = function() {snapshotName = this.download;};
   a.downloadLocalSnapshot();
-  check(snapshotBlob.type === 'application/json' && snapshotName.startsWith('Discord-PowerTools-1.6.0-'), 'Snapshot creates downloadable JSON with versioned filename');
+  check(snapshotBlob.type === 'application/json' && snapshotName.startsWith('Discord-PowerTools-1.7.0-'), 'Snapshot creates downloadable JSON with versioned filename');
   check(!w.document.querySelector('a[download]'), 'Snapshot temporary anchor removed');
   await new Promise(r => setTimeout(r, 1100));
   check(revoked, 'Snapshot object URL released after download request');

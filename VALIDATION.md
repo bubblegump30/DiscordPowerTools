@@ -1,12 +1,13 @@
-# Validation — 1.6.0
+# Validation — 1.7.0
 
-Completed November 6, 2026.
+Completed December 27, 2026.
 
 ## Passed
 
 - Node.js syntax check of the complete userscript.
 - ESLint static checks: undefined names, duplicate declarations/arguments/object keys, unreachable code, constructor/super usage and typeof values.
 - 55 assertions in the jsdom/Acorn suite, including all 17 tabs rendering without caught or uncaught renderer errors.
+- 21 regression cases covering the 1.7.0 fixes, snapshot import and import validation.
 - Single shared MutationObserver, no duplicate top-level functions, no eval/dynamic Function or remote code grants, no-frame metadata and script size below 2 MB.
 - Corrupt settings and non-finite timer/diagnostic values; unknown keys; explicit false values; normalized persistence.
 - No new local mirror for successful manager writes; manager failure recovery, stale manager data and successful manager recovery.

@@ -1,6 +1,6 @@
 # Discord PowerTools
 
-Created by **KyleAustin85**. Version **1.6.0**.
+Created by **KyleAustin85**. Version **1.7.0**.
 
 A readable, self-contained userscript for the Discord website, intended for distribution on **Greasy Fork**. It runs on discord.com, ptb.discord.com and canary.discord.com. It does not work inside the Discord desktop application.
 
@@ -24,9 +24,18 @@ No Node.js build or npm installation is needed to use the script. The npm depend
 - Theme Studio, panel customization and an optional render-cadence FPS badge.
 - Local cosmetic profile previews. These do not grant Nitro or change what other people see.
 - Link cleaning, private external opening and experimental request guards.
-- Diagnostics, safe mode and copy/download snapshot exports.
+- Diagnostics, safe mode, and snapshot export and import.
 
 All 17 dashboard tabs are retained. Use Left/Right, Home and End to move through tabs. Escape closes the dashboard and returns focus to the launcher. Nested tools may handle Escape first.
+
+| Shortcut | Action |
+| --- | --- |
+| Alt+Shift+P | Open or close the dashboard |
+| Alt+Shift+J | Open Smart Search (then ↑/↓ and Enter) |
+| Alt+Shift+F | Toggle Focus Mode |
+| Ctrl+Enter | Save the note you are typing |
+
+Shortcuts also work while the Discord message box is focused. Buttons that clear or reset a whole library ask for a second click.
 
 ## Data and permissions
 
@@ -36,7 +45,9 @@ Notes, bookmarks, settings and saved message text are stored in your userscript 
 
 Settings are local to the browser/manager profile, **not separated by Discord account**. If you switch Discord accounts in the same browser profile, saved PowerTools records remain available. Keep exports private: they can contain message text, channel/server IDs, notes and signed media URLs.
 
-The Stable tab's JSON snapshot is an export for inspection/manual recovery. There is **no automatic restore/import interface**. Local cosmetic image data is omitted from the export. It is not a complete portable backup of every asset.
+The Stable tab can export a JSON snapshot and import it again. Importing replaces your settings and adds missing notes, bookmarks, pins and profiles; **records you already have are never overwritten**. Libraries keep their size limits, so extra records are skipped when one is full. Running timers, statistics, recent channels and search history are not imported, and local cosmetic image data is omitted from the export. Only import snapshots you trust.
+
+Saved records are reloaded when you return to a Discord tab, so several open tabs do not overwrite each other's notes and bookmarks.
 
 ## Compatibility limits
 
@@ -48,7 +59,7 @@ The FPS badge measures browser animation-frame cadence, not Discord server perfo
 
 ## Greasy Fork publishing
 
-Upload the **complete `Discord-PowerTools.user.js` source**, not this repository ZIP or a loader. Retain the name, namespace and MIT license metadata; use the increased version 1.6.0. The code is readable and below Greasy Fork's 2 MB script limit. There is no custom update checker or alternate update URL.
+Upload the **complete `Discord-PowerTools.user.js` source**, not this repository ZIP or a loader. Retain the name, namespace and MIT license metadata; use the increased version 1.7.0. The code is readable and below Greasy Fork's 2 MB script limit. There is no custom update checker or alternate update URL.
 
 Use `GREASYFORK-INFO.md` for the listing and `CHANGELOG.md` for release notes. Greasy Fork publication and moderation approval have not been performed by this repository update.
 
@@ -61,4 +72,4 @@ npm ci
 npm test
 ```
 
-Checks cover syntax, static analysis, metadata/size, all 17 tabs in jsdom, corrupt settings, storage recovery, queued media mutations, overlay exclusion, keyboard behavior and duplicate injection. See `VALIDATION.md` for results and remaining live checks.
+Checks cover syntax, static analysis, metadata/size, all 17 tabs in jsdom, corrupt settings, storage recovery, queued media mutations, overlay exclusion, keyboard behavior, duplicate injection and a regression case for each 1.7.0 fix. See `VALIDATION.md` for results and remaining live checks.
